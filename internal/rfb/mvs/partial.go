@@ -94,15 +94,23 @@ func (d *Decoder) decodePartial(update []byte, x, y, width, height int, target *
 			case tileWhite:
 				fillTile(target, pixelX, pixelY, tileWidth, tileHeight, colorWhite)
 			case tileCopyLeft, tileCopyAbove:
+				// Copy from the neighbouring tile's pixels, not from the
+				// framebuffer-aligned tile grid: a rectangle need not start
+				// on an 8-pixel boundary, so the tile above or left was
+				// written at pixelY-8 or pixelX-8, not at a multiple of 8.
+				sourceX, sourceY := pixelX-8, pixelY
 				source := globalTile - 1
 				if tileType == tileCopyAbove {
+					sourceX, sourceY = pixelX, pixelY-8
 					source = globalTile - d.tilesWide
 				}
-				if source < 0 {
+				if sourceX < 0 || sourceY < 0 {
 					continue
 				}
 				state.copySource = int32(source)
-				copyTile(target, pixelX, pixelY, source%d.tilesWide*8, source/d.tilesWide*8, tileWidth, tileHeight)
+				state.copyX = int32(sourceX)
+				state.copyY = int32(sourceY)
+				copyTile(target, pixelX, pixelY, sourceX, sourceY, tileWidth, tileHeight)
 			case tileBilevel:
 				decodeBilevel(&secondary, colorWhite, colorBlack, colorWhite, pixels)
 				blitTile(target, pixelX, pixelY, tileWidth, tileHeight, pixels)

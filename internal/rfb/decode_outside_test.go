@@ -133,49 +133,6 @@ func pixelAt(client *Client, x, y int) []byte {
 	return append([]byte(nil), client.framebuffer.Pix[offset:offset+4]...)
 }
 
-// The Mac draws for a new geometry before it announces the resize in the same
-// update. The rectangle is decoded once the resize makes it fit.
-func TestMVSRectangleOutsideBeforeResize(t *testing.T) {
-	var data []byte
-	data = append(data, mvsRectangle(24, 0, mvsFullRefine(false, 3))...)
-	data = append(data, rectangleBytes(0, 0, 32, 32, EncodingDesktopSize)...)
-	client := smallClient(data)
-	update, err := client.receiveRectangles(2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if client.framebuffer.Width != 32 || client.framebuffer.Height != 32 {
-		t.Fatalf("framebuffer %dx%d, want 32x32", client.framebuffer.Width, client.framebuffer.Height)
-	}
-	if len(update.Rectangles) != 1 || update.Rectangles[0].X != 24 {
-		t.Fatalf("rectangles %v, want the deferred one at x=24", update.Rectangles)
-	}
-	if bytes.Equal(pixelAt(client, 24, 0), make([]byte, 4)) {
-		t.Fatal("the deferred rectangle was never drawn")
-	}
-}
-
-// The deferred rectangle inserts its cache entry in arrival order, so a cache
-// reference after the resize resolves to it.
-func TestMVSCacheReferenceAfterDeferredRectangle(t *testing.T) {
-	var data []byte
-	data = append(data, mvsRectangle(24, 0, mvsFullRefine(true, 3))...)
-	data = append(data, rectangleBytes(0, 0, 32, 32, EncodingDesktopSize)...)
-	data = append(data, mvsRectangle(0, 8, mvsFullCache(1))...)
-	client := smallClient(data)
-	_, err := client.receiveRectangles(3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	drawn := pixelAt(client, 24, 0)
-	if bytes.Equal(drawn, make([]byte, 4)) {
-		t.Fatal("the deferred rectangle was never drawn")
-	}
-	if got := pixelAt(client, 0, 8); !bytes.Equal(got, drawn) {
-		t.Fatalf("cache hit drew %v, want entry 1 %v", got, drawn)
-	}
-}
-
 // A quantisation update in a rectangle outside the framebuffer still applies.
 func TestMVSQuantizationOutsideFramebufferApplies(t *testing.T) {
 	tile := mvsRectangle(0, 0, mvsFullRefine(false, 3))

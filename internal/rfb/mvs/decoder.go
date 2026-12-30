@@ -18,6 +18,8 @@ const (
 type tileState struct {
 	generation uint32
 	copySource int32
+	copyX      int32
+	copyY      int32
 }
 
 type tileBaseline struct {

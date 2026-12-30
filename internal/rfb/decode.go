@@ -60,6 +60,30 @@ func (d *decoders) resetMVS(width, height int) {
 		d.mvs = mvs.NewDecoder()
 	}
 	d.mvs.Reset(width, height)
+	// Held image rectangles were encoded against the pre-resize decoder
+	// state, so replaying them after the reset decodes them against cleared
+	// baselines and tile state and garbles the frame. Drop them; the server
+	// redraws the new geometry. Quantisation updates carry no geometry, so
+	// they survive.
+	kept := d.deferred[:0]
+	keptBytes := 0
+	for _, held := range d.deferred {
+		if mvsQuantizationUpdate(held.payload) {
+			kept = append(kept, held)
+			keptBytes += len(held.payload)
+		}
+	}
+	d.deferred = kept
+	d.deferredBytes = keptBytes
+	d.deferredUpdates = 0
+}
+
+// mvsQuantizationUpdate reports whether a held payload is a quantisation
+// update, which sets decoder tables and does not depend on the geometry the
+// rectangle was encoded against. It matches mvsFits, which treats payload
+// type 2 as geometry-independent.
+func mvsQuantizationUpdate(payload []byte) bool {
+	return len(payload) == 129 && payload[0] == 2
 }
 
 // mvsFits reports whether the payload can be decoded into the framebuffer now.

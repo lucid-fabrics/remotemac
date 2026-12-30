@@ -505,6 +505,15 @@ static void warp_to_middle(GtkWidget *widget) {
 	if (!oss_visible_middle(picture, screen, &x, &y)) {
 		return;
 	}
+	if (raw_display != NULL) {
+		// Warping to the place the pointer already is still raises a motion
+		// event on the raw connection, and that event calls this again, so a
+		// warp made here would keep itself going. Stand aside when already
+		// there.
+		if (!read_pointer(surface) || (cache.pointer_x == x && cache.pointer_y == y)) {
+			return;
+		}
+	}
 	Display *display = gdk_x11_display_get_xdisplay(gdk_display);
 	gdk_x11_display_error_trap_push(gdk_display);
 	XWarpPointer(display, None, DefaultRootWindow(display), 0, 0, 0, 0, x, y);

@@ -37,9 +37,13 @@ const (
 	keysymEnd       uint32 = 0xff57
 	keysymInsert    uint32 = 0xff63
 	keysymHelp      uint32 = 0xff6a
-	keysymMenu      uint32 = 0xff67
-	keysymF1        uint32 = 0xffbe
-	keysymKeypad0   uint32 = 0xffb0
+	// The mouse back and forward buttons, as X11 reports them: the input
+	// drivers map button 8 and 9 to the evdev KEY_BACK and KEY_FORWARD keys.
+	keysymMouseBack    uint32 = 0x1008ff26 // XF86Back
+	keysymMouseForward uint32 = 0x1008ff27 // XF86Forward
+	keysymMenu         uint32 = 0xff67
+	keysymF1           uint32 = 0xffbe
+	keysymKeypad0      uint32 = 0xffb0
 )
 
 type keyEntry struct {
@@ -264,6 +268,27 @@ func hidFromKeycode(keycode uint32) uint32 {
 		return 0
 	}
 	return evdevToHID[keycode-evdevOffset]
+}
+
+// isSideButton reports whether keyval is the mouse back or forward button.
+// libadwaita's navigation view pops on those keys, so a live session swallows
+// them instead of letting the page leave.
+func isSideButton(keyval uint32) bool {
+	return keyval == keysymMouseBack || keyval == keysymMouseForward
+}
+
+// The pointer button numbers of the mouse back and forward buttons. X11 also
+// reports them as the keys above; other display servers report only these, so
+// a live session has to swallow both forms.
+const (
+	buttonMouseBack    = 8
+	buttonMouseForward = 9
+)
+
+// isSideButtonNumber reports whether a pointer button number is the mouse back
+// or forward button, which the navigation view pops on.
+func isSideButtonNumber(button uint) bool {
+	return button == buttonMouseBack || button == buttonMouseForward
 }
 
 // Command key choices of the preferences.

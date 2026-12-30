@@ -20,33 +20,32 @@ func drawn(t *testing.T, client *Client, x, y int) []byte {
 	return pixel
 }
 
-// An in-bounds rectangle that arrives behind a waiting one waits too, so the
-// cache entries are numbered in stream order and the cache hits that follow
-// the resize resolve to the right tile.
+// A resize drops every held image rectangle, including in-bounds ones that
+// were only waiting behind an out-of-bounds one. Fresh rectangles after the
+// resize decode normally, with the cache numbering starting again.
 func TestMVSInBoundsBehindHeldRectangle(t *testing.T) {
 	client := smallClient(concat(
 		mvsRectangle(24, 0, mvsFullRefine(false, 3)),
 		mvsRectangle(0, 0, mvsFullRefine(true, 3)),
 		resize32,
+		mvsRectangle(24, 0, mvsFullRefine(false, 3)),
 		mvsRectangle(0, 8, mvsFullCache(1)),
-		mvsRectangle(8, 8, mvsFullCache(2)),
 	))
-	update, err := client.receiveRectangles(5)
-	if err != nil {
+	if _, err := client.receiveRectangles(3); err != nil {
 		t.Fatal(err)
 	}
-	first, second := drawn(t, client, 24, 0), drawn(t, client, 0, 0)
-	if bytes.Equal(first, second) {
-		t.Fatal("the two refined tiles look the same, the test cannot tell the order")
+	if len(client.decoders.deferred) != 0 || client.decoders.deferredBytes != 0 {
+		t.Fatal("the held rectangles were not dropped on resize")
 	}
+	if _, err := client.receiveRectangles(2); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pixelAt(client, 0, 0), make([]byte, 4)) {
+		t.Fatal("the queued rectangle was drawn despite the resize drop")
+	}
+	first := drawn(t, client, 24, 0)
 	if got := drawn(t, client, 0, 8); !bytes.Equal(got, first) {
-		t.Fatalf("cache entry 1 drew %v, want the held tile %v", got, first)
-	}
-	if got := drawn(t, client, 8, 8); !bytes.Equal(got, second) {
-		t.Fatalf("cache entry 2 drew %v, want the queued tile %v", got, second)
-	}
-	if len(update.Rectangles) != 4 {
-		t.Fatalf("%d rectangles reported, want 4", len(update.Rectangles))
+		t.Fatalf("cache entry 1 drew %v, want the fresh tile %v", got, first)
 	}
 }
 
@@ -80,8 +79,8 @@ func TestMVSQuantizationBehindHeldRectangle(t *testing.T) {
 	}
 }
 
-// LastRect ends the update early. The waiting rectangle is still decoded when
-// the resize came before it.
+// LastRect ends the update early. The resize still drops the waiting
+// rectangle, and the bytes after LastRect are never read.
 func TestMVSHeldEndsWithLastRect(t *testing.T) {
 	client := smallClient(concat(
 		mvsRectangle(24, 0, mvsFullRefine(false, 3)),
@@ -92,7 +91,9 @@ func TestMVSHeldEndsWithLastRect(t *testing.T) {
 	if _, err := client.receiveRectangles(4); err != nil {
 		t.Fatal(err)
 	}
-	drawn(t, client, 24, 0)
+	if !bytes.Equal(pixelAt(client, 24, 0), make([]byte, 4)) {
+		t.Fatal("the held rectangle was drawn despite the resize drop")
+	}
 	if len(client.decoders.deferred) != 0 {
 		t.Fatal("a rectangle still waits")
 	}

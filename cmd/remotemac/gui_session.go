@@ -1305,6 +1305,35 @@ func (v *sessionView) installInput() {
 		v.onKey(keys, keyval, keycode, state, false)
 	})
 	v.screen.AddController(keys)
+
+	// The mouse back and forward buttons reach the session page two ways: as
+	// the keys XF86Back and XF86Forward (see isSideButton) on X11, and as
+	// button 8 and 9 presses everywhere else (see isSideButtonNumber). Either
+	// way the navigation view pops on them, which would end the session, so
+	// claim them in the capture phase, before the navigation view's own
+	// handlers see them, whatever widget in the page has focus. They are not
+	// forwarded: the Mac never gets side buttons (see buttonBit).
+	sideKeys := gtk.NewEventControllerKey()
+	sideKeys.SetPropagationPhase(gtk.PhaseCapture)
+	sideKeys.ConnectKeyPressed(func(keyval, _ uint, _ gdk.ModifierType) bool {
+		return isSideButton(uint32(keyval))
+	})
+	v.page.AddController(sideKeys)
+
+	sideButtons := gtk.NewGestureClick()
+	sideButtons.SetButton(0)
+	sideButtons.SetPropagationPhase(gtk.PhaseCapture)
+	sideButtons.ConnectPressed(func(_ int, _, _ float64) {
+		if isSideButtonNumber(sideButtons.CurrentButton()) {
+			sideButtons.SetState(gtk.EventSequenceClaimed)
+		}
+	})
+	sideButtons.ConnectReleased(func(_ int, _, _ float64) {
+		if isSideButtonNumber(sideButtons.CurrentButton()) {
+			sideButtons.SetState(gtk.EventSequenceClaimed)
+		}
+	})
+	v.page.AddController(sideButtons)
 	v.im.ConnectCommit(v.onText)
 
 	motion := gtk.NewEventControllerMotion()

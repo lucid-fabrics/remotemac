@@ -43,7 +43,10 @@ func (d *Decoder) decodeFull(update []byte, x, y, width, height int, target *bgr
 				if source < 0 || d.tiles[source].generation != state.generation {
 					continue
 				}
-				copyTile(target, pixelX, pixelY, int(source)%d.tilesWide*8, int(source)/d.tilesWide*8, tileWidth, tileHeight)
+				// The source tile was written at a rectangle-local pixel
+				// origin that need not be 8-aligned; use the origin stored
+				// when the copy was decoded, not the tile-grid position.
+				copyTile(target, pixelX, pixelY, int(state.copyX), int(state.copyY), tileWidth, tileHeight)
 			case fullCache:
 				var index uint16
 				if reader.readBit() {
