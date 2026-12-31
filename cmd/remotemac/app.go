@@ -354,7 +354,7 @@ func (a *app) helperPairingFlow() *helperPairing {
 
 func (a *app) initHelper() {
 	a.helperOnce.Do(func() {
-		a.helper = &helperKeys{secrets: keyringSecrets{}}
+		a.helper = &helperKeys{secrets: newWalletSecrets()}
 		a.pairing = newHelperPairing(a.helper)
 	})
 }

@@ -30,7 +30,7 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
-	connections := newStore(path, keyringSecrets{})
+	connections := newStore(path, newWalletSecrets())
 	if cache, cacheErr := os.UserCacheDir(); cacheErr == nil {
 		connections.withCache(filepath.Join(cache, configName))
 	}
