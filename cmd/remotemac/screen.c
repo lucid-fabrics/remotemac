@@ -39,6 +39,10 @@ G_DEFINE_FINAL_TYPE(OssScreen, oss_screen, GTK_TYPE_WIDGET)
 
 // ---- the video picture ---------------------------------------------------
 
+// The Mac's High Performance stream cuts a picture into up to 16 strips, one
+// texture each; GTK draws them stacked as one picture.
+#define OSS_MAX_STRIPS 16
+
 #define OSS_TYPE_VIDEO_VIEW (oss_video_view_get_type())
 G_DECLARE_FINAL_TYPE(OssVideoView, oss_video_view, OSS, VIDEO_VIEW, GtkWidget)
 
@@ -54,6 +58,13 @@ struct _OssVideoView {
 	GdkTexture *texture;
 	OssPresent present;
 	gboolean fresh; // texture was not drawn yet
+	// Strips of a High Performance picture: one texture per band, drawn stacked.
+	GdkTexture *strips[OSS_MAX_STRIPS];
+	int strip_y[OSS_MAX_STRIPS];
+	int strip_bands;
+	GdkTexture *pending_strips[OSS_MAX_STRIPS];
+	int pending_strip_y[OSS_MAX_STRIPS];
+	int pending_strip_bands;
 	guint64 presented;
 	gint64 age_last_us, age_total_us;
 	graphene_rect_t viewport;
@@ -63,12 +74,30 @@ struct _OssVideoView {
 
 G_DEFINE_FINAL_TYPE(OssVideoView, oss_video_view, GTK_TYPE_WIDGET)
 
+static void clear_strips(OssVideoView *self) {
+	for (int i = 0; i < OSS_MAX_STRIPS; i++) {
+		g_clear_object(&self->strips[i]);
+		self->strip_y[i] = 0;
+	}
+	self->strip_bands = 0;
+}
+
+static void clear_pending_strips(OssVideoView *self) {
+	for (int i = 0; i < OSS_MAX_STRIPS; i++) {
+		g_clear_object(&self->pending_strips[i]);
+		self->pending_strip_y[i] = 0;
+	}
+	self->pending_strip_bands = 0;
+}
+
 static void oss_video_view_dispose(GObject *object) {
 	OssVideoView *self = OSS_VIDEO_VIEW(object);
 	g_mutex_lock(&self->lock);
 	g_clear_object(&self->pending);
+	clear_pending_strips(self);
 	g_mutex_unlock(&self->lock);
 	g_clear_object(&self->texture);
+	clear_strips(self);
 	G_OBJECT_CLASS(oss_video_view_parent_class)->dispose(object);
 }
 
@@ -85,7 +114,7 @@ static void oss_video_view_measure(GtkWidget *widget, GtkOrientation orientation
 
 static void oss_video_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
 	OssVideoView *self = OSS_VIDEO_VIEW(widget);
-	if (self->texture == NULL || self->viewport.size.width <= 0 || self->viewport.size.height <= 0) {
+	if ((self->texture == NULL && self->strip_bands == 0) || self->viewport.size.width <= 0 || self->viewport.size.height <= 0) {
 		return;
 	}
 	if (self->fresh) {
@@ -95,6 +124,26 @@ static void oss_video_view_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
 		self->age_total_us += self->age_last_us;
 	}
 	const graphene_rect_t *port = &self->viewport;
+	if (self->strip_bands > 0) {
+		int src_w = self->present.src_width > 0 ? self->present.src_width : 1;
+		int src_h = self->present.src_height > 0 ? self->present.src_height : 1;
+		float strip_x = port->size.width / (float)src_w;
+		float strip_y = port->size.height / (float)src_h;
+		GskScalingFilter strip_filter = strip_x > 1.0f || strip_y > 1.0f ? GSK_SCALING_FILTER_LINEAR : self->filter;
+		gtk_snapshot_push_clip(snapshot, &GRAPHENE_RECT_INIT(port->origin.x, port->origin.y, port->size.width, port->size.height));
+		for (int band = 0; band < self->strip_bands; band++) {
+			if (self->strips[band] == NULL) {
+				continue;
+			}
+			int strip_w = gdk_texture_get_width(self->strips[band]);
+			int strip_h = gdk_texture_get_height(self->strips[band]);
+			graphene_rect_t bounds = GRAPHENE_RECT_INIT(port->origin.x, port->origin.y + self->strip_y[band] * strip_y, strip_w * strip_x,
+			                                            strip_h * strip_y);
+			gtk_snapshot_append_scaled_texture(snapshot, self->strips[band], strip_filter, &bounds);
+		}
+		gtk_snapshot_pop(snapshot);
+		return;
+	}
 	int tex_w = gdk_texture_get_width(self->texture), tex_h = gdk_texture_get_height(self->texture);
 	int sx = self->present.src_x, sy = self->present.src_y;
 	int sw = self->present.src_width > 0 ? self->present.src_width : tex_w;
@@ -138,13 +187,45 @@ static void oss_video_view_init(OssVideoView *self) {
 // Runs on the main loop: the latest picture becomes the one to draw.
 static gboolean video_view_apply(gpointer data) {
 	OssVideoView *self = OSS_VIDEO_VIEW(data);
+	GdkTexture *strips[OSS_MAX_STRIPS];
+	int strip_y[OSS_MAX_STRIPS];
+	int bands;
 	g_mutex_lock(&self->lock);
 	GdkTexture *texture = self->pending;
 	OssPresent present = self->pending_present;
 	self->pending = NULL;
+	bands = self->pending_strip_bands;
+	self->pending_strip_bands = 0;
+	for (int band = 0; band < OSS_MAX_STRIPS; band++) {
+		strips[band] = self->pending_strips[band];
+		strip_y[band] = self->pending_strip_y[band];
+		self->pending_strips[band] = NULL;
+	}
 	self->idle_queued = FALSE;
 	g_mutex_unlock(&self->lock);
-	if (texture != NULL) {
+	if (bands > 0) {
+		if (bands != self->strip_bands) {
+			clear_strips(self);
+			self->strip_bands = bands;
+		}
+		gboolean fresh = FALSE;
+		for (int band = 0; band < bands; band++) {
+			if (strips[band] == NULL) {
+				continue;
+			}
+			g_clear_object(&self->strips[band]);
+			self->strips[band] = strips[band];
+			self->strip_y[band] = strip_y[band];
+			fresh = TRUE;
+		}
+		g_clear_object(&self->texture);
+		if (fresh) {
+			self->present = present;
+			self->fresh = TRUE;
+			gtk_widget_queue_draw(GTK_WIDGET(self));
+		}
+	} else if (texture != NULL) {
+		clear_strips(self);
 		g_clear_object(&self->texture);
 		self->texture = texture;
 		self->present = present;
@@ -152,6 +233,32 @@ static gboolean video_view_apply(gpointer data) {
 		gtk_widget_queue_draw(GTK_WIDGET(self));
 	}
 	return G_SOURCE_REMOVE;
+}
+
+static void video_view_present_strip(OssVideoView *self, GdkTexture *texture, int band, int bands, int y, const OssPresent *present) {
+	if (texture == NULL) {
+		return;
+	}
+	if (bands < 1 || bands > OSS_MAX_STRIPS || band < 0 || band >= bands) {
+		g_object_unref(texture);
+		return;
+	}
+	g_mutex_lock(&self->lock);
+	if (self->pending_strips[band] != NULL) {
+		g_object_unref(self->pending_strips[band]);
+		self->replaced++;
+	}
+	self->pending_strips[band] = texture;
+	self->pending_strip_y[band] = y;
+	self->pending_strip_bands = bands;
+	self->pending_present = *present;
+	self->queued++;
+	gboolean queue = !self->idle_queued;
+	self->idle_queued = TRUE;
+	g_mutex_unlock(&self->lock);
+	if (queue) {
+		g_idle_add_full(G_PRIORITY_DEFAULT, video_view_apply, g_object_ref(self), g_object_unref);
+	}
 }
 
 static void video_view_present(OssVideoView *self, GdkTexture *texture, const OssPresent *present) {
@@ -460,6 +567,11 @@ void oss_screen_present_video(GtkWidget *screen, GdkTexture *texture, const OssP
 	video_view_present(OSS_VIDEO_VIEW(self->view), texture, present);
 }
 
+void oss_screen_present_strip(GtkWidget *screen, GdkTexture *texture, int band, int bands, int y, const OssPresent *present) {
+	OssScreen *self = OSS_SCREEN(screen);
+	video_view_present_strip(OSS_VIDEO_VIEW(self->view), texture, band, bands, y, present);
+}
+
 // The GL renderer string of a context on the default display, found once.
 static const char *gl_renderer_string(GdkDisplay *display) {
 	static char found[128];
@@ -513,8 +625,10 @@ void oss_screen_release_video(GtkWidget *screen) {
 	OssVideoView *view = OSS_VIDEO_VIEW(OSS_SCREEN(screen)->view);
 	g_mutex_lock(&view->lock);
 	g_clear_object(&view->pending);
+	clear_pending_strips(view);
 	g_mutex_unlock(&view->lock);
 	g_clear_object(&view->texture);
+	clear_strips(view);
 	gtk_widget_queue_draw(screen);
 }
 

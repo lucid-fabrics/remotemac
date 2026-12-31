@@ -528,14 +528,13 @@ func TestStreamFailsWhenNoDecoderWorks(t *testing.T) {
 	})
 }
 
-// A stream the viewer did not ask for (bands, 10 bit) is refused without opening a decoder.
+// A stream the viewer did not ask for (10 bit, 4:4:4) is refused without opening a decoder.
 func TestStreamRefusesFormatsItDidNotOffer(t *testing.T) {
 	clip := builtinClip(t)
 	plan := planVideo(videoSoftware, videoCaps{HEVCSoftware: true}, true)
 	cases := map[string]func(*media.VideoFormat){
-		"four bands": func(f *media.VideoFormat) { f.Bands = 4 },
-		"ten bit":    func(f *media.VideoFormat) { f.Color.BitDepth = 10 },
-		"4:4:4":      func(f *media.VideoFormat) { f.Color.ChromaFormat = 3 },
+		"ten bit": func(f *media.VideoFormat) { f.Color.BitDepth = 10 },
+		"4:4:4":   func(f *media.VideoFormat) { f.Color.ChromaFormat = 3 },
 	}
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -737,3 +736,37 @@ func TestStreamKnowsHowLongItHasBeenQuiet(t *testing.T) {
 
 // noSound is a Mac that sends no sound: the server then answers without an audio stream.
 func noSound() (media.ServerAudioSource, error) { return nil, media.ErrAudioUnsupported }
+
+// The Mac skips a strip whose content did not change, so a picture is joined from the
+// newest strip of every band, not from four strips of one RTP timestamp. Pictures are
+// joined no faster than the screen shows them.
+func TestStripsJoinTheNewestBands(t *testing.T) {
+	plan := planVideo(videoSoftware, videoCaps{HEVCSoftware: true}, true)
+	stream := newVideoStream(quiet, plan, "", 1, &countingPresenter{}, nil)
+	defer stream.close()
+	frame := func() *videoFrame { return &videoFrame{} }
+	first, second, third := frame(), frame(), frame()
+	if _, ready := stream.addStrip(0, 100, 4, first); ready {
+		t.Fatal("one band completed a picture")
+	}
+	if _, ready := stream.addStrip(1, 100, 4, second); ready {
+		t.Fatal("two bands completed a picture")
+	}
+	if _, ready := stream.addStrip(2, 100, 4, third); ready {
+		t.Fatal("three bands completed a picture")
+	}
+	batch, ready := stream.addStrip(3, 100, 4, frame())
+	if !ready || batch[0] != first || batch[1] != second || batch[2] != third || batch[3] == nil {
+		t.Fatalf("the first picture came back as %v (ready %v)", batch, ready)
+	}
+	// A newer strip for one band is kept but waits for the screen's interval.
+	renewed := frame()
+	if _, ready := stream.addStrip(0, 200, 4, renewed); ready {
+		t.Fatal("the screen was given two pictures within one interval")
+	}
+	time.Sleep(stripPresentInterval)
+	batch, ready = stream.addStrip(1, 200, 4, frame())
+	if !ready || batch[0] != renewed || batch[2] != third {
+		t.Fatalf("the second picture joined %v (ready %v), want the newest band zero and the kept band two", batch, ready)
+	}
+}

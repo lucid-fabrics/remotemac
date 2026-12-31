@@ -84,8 +84,8 @@ func TestPlanVideoOffer(t *testing.T) {
 	if offer.PixelFormats&media.PixelFormat444TenBitFullRange != 0 {
 		t.Fatal("HDR is not offered")
 	}
-	if offer.TilesPerFrame != 1 {
-		t.Fatalf("%d bands, one decoder takes one", offer.TilesPerFrame)
+	if offer.TilesPerFrame != 4 {
+		t.Fatalf("%d bands, the Mac picks up to four", offer.TilesPerFrame)
 	}
 	if !offer.ImmediatePlayout {
 		t.Fatalf("offer %+v", offer)

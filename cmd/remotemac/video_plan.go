@@ -238,8 +238,11 @@ func planVideo(mode videoMode, caps videoCaps, serverHasVideo bool) videoPlan {
 	plan.Offer = media.OfferOptions{
 		Codecs: []media.Codec{plan.Codec},
 		// Standard dynamic range, 4:2:0, full or video range. HDR adds 4:4:4 10-bit (withHDR).
-		PixelFormats:  media.PixelFormatsSDR420,
-		TilesPerFrame: 1,
+		PixelFormats: media.PixelFormatsSDR420,
+		// The Mac answers with four horizontal strips or fewer, whichever it supports:
+		// Screen Sharing on macOS 14 and 15 only accelerates at four, and the viewer
+		// stacks them into one picture.
+		TilesPerFrame: 4,
 		// A viewer on a LAN wants the newest picture, not a smooth delay: the library hands
 		// units over as they complete and the widget shows the latest.
 		ImmediatePlayout: true,

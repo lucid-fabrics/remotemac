@@ -351,7 +351,9 @@ func (o *Offer) Message() []byte {
 	if !o.options.CursorInVideo {
 		flags |= messageFlagNoCursor
 	}
-	binary.BigEndian.PutUint32(message[6:], flags)
+	// The flags word is host-endian, not big-endian like the rest of the header
+	// (RFC notes: sub_1000352ac lifts it with an un-byteswapped load).
+	binary.NativeEndian.PutUint32(message[6:], flags)
 	binary.BigEndian.PutUint16(message[0x0a:], uint16(len(audioOffer)))
 	binary.BigEndian.PutUint16(message[0x0c:], uint16(len(videoOffer)))
 	copy(message[0x14:], o.sessionID[:])

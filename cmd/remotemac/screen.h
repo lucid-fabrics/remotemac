@@ -78,6 +78,12 @@ void oss_screen_set_video(GtkWidget *screen, gboolean on);
 // one that was not drawn before a newer one arrived is dropped.
 void oss_screen_present_video(GtkWidget *screen, GdkTexture *texture, const OssPresent *present);
 
+// oss_screen_present_strip hands over one horizontal strip of a High Performance picture,
+// in pixels from the top of the canvas. The strips are drawn stacked into the viewport as
+// one picture, each from its own texture, so the GPU keeps decoding and the compositor
+// scales them. It may be called on any thread and takes the caller's reference to texture.
+void oss_screen_present_strip(GtkWidget *screen, GdkTexture *texture, int band, int bands, int y, const OssPresent *present);
+
 // OssRenderer says what draws the widget: the GSK renderer, the GL renderer's name when it is
 // GL, and whether it is a GPU. A software renderer (llvmpipe, Cairo) cannot take a DMA-BUF
 // from the GPU decoder, and the display may still list the formats of a GPU it does not use.

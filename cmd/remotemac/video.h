@@ -121,6 +121,14 @@ double oss_frame_luma_mean(const OssFrame *frame);
 // DMA-BUF path is not tried until oss_dmabuf_failures_reset.
 GdkTexture *oss_frame_texture(const OssFrame *frame, GdkDisplay *display, gboolean dmabuf, gint *dmabuf_failures, OssOutput *output);
 
+// oss_strips_texture joins the horizontal strips of one High Performance picture into a
+// single texture at the canvas size: a picture cut into strips must reach the screen as
+// one surface, or the compositor's filtering leaves a line at every seam. The strips are
+// placed at their own height, in band order, and the last one is clipped to the canvas;
+// only 8-bit 4:2:0 planes are joined, and NULL is returned for anything else. The caller
+// keeps the frames and frees them.
+GdkTexture *oss_strips_texture(OssFrame **frames, int bands, int canvas_width, int canvas_height, OssOutput *output);
+
 // oss_dmabuf_failures_reset lets the DMA-BUF path be tried again.
 void oss_dmabuf_failures_reset(gint *dmabuf_failures);
 

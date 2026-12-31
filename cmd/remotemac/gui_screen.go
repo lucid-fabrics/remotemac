@@ -229,6 +229,36 @@ func (s *screenView) present(frame *videoFrame) outputKind {
 	return outputMemory
 }
 
+// presentStrips joins the strips of the Mac's High Performance picture into one texture
+// at the canvas size and hands it to the widget. A picture cut into strips must reach the
+// screen as one surface: drawn as separate textures, the compositor's filtering leaves a
+// line at every seam. The frames stay with the caller.
+func (s *screenView) presentStrips(frames []*videoFrame, bands int) outputKind {
+	if len(frames) < bands || bands < 1 {
+		return outputNone
+	}
+	stripFrames := make([]*C.OssFrame, bands)
+	for band := 0; band < bands; band++ {
+		stripFrames[band] = frames[band].c
+	}
+	var output C.OssOutput
+	texture := C.oss_strips_texture(&stripFrames[0], C.int(bands), C.int(s.width), C.int(s.height), &output)
+	first := frames[0]
+	if texture == nil {
+		return outputNone
+	}
+	present := C.OssPresent{
+		src_width:   C.int(s.width),
+		src_height:  C.int(s.height),
+		received_us: first.info.received_us,
+		decoded_us:  first.info.decoded_us,
+		decode_us:   first.info.decode_us,
+		output:      output,
+	}
+	C.oss_screen_present_video(s.c, texture, &present)
+	return outputCopy
+}
+
 // screenVideo is what the widget knows about the video it draws.
 type screenVideo struct {
 	Active                      bool

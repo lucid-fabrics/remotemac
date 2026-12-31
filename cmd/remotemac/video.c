@@ -1467,6 +1467,244 @@ static GdkTexture *texture_from_memory(const AVFrame *av, const OssFrameInfo *in
 // again by whoever owns the counter (a session's screen), until it is reset.
 #define DMABUF_FAILURE_LIMIT 3
 
+// software_copy makes a CPU frame of a decoded one: a software frame as it is, a GPU
+// frame read back from the surface. The result is freed with av_frame_free.
+static AVFrame *software_copy(const OssFrame *frame) {
+	if (frame->av->format != AV_PIX_FMT_VAAPI) {
+		return av_frame_clone(frame->av);
+	}
+	AVFrame *copy = av_frame_alloc();
+	if (copy == NULL) {
+		return NULL;
+	}
+	if (av_hwframe_transfer_data(copy, frame->av, 0) < 0) {
+		av_frame_free(&copy);
+		return NULL;
+	}
+	copy->crop_left = frame->av->crop_left;
+	copy->crop_top = frame->av->crop_top;
+	copy->crop_right = frame->av->crop_right;
+	copy->crop_bottom = frame->av->crop_bottom;
+	return copy;
+}
+
+// A few strip canvases are kept and reused: a fresh 34 MB allocation per picture costs
+// more in page faults than the copying itself.
+#define STRIP_CANVAS_SLOTS 3
+typedef struct {
+	guint8 *data;
+	gsize size;
+	gboolean busy;
+} StripCanvas;
+static StripCanvas strip_canvases[STRIP_CANVAS_SLOTS];
+static GMutex strip_canvas_lock;
+
+typedef struct {
+	int slot;
+	guint8 *data;
+	gsize size;
+} StripCanvasLease;
+
+static guint8 *strip_canvas_acquire(gsize size, StripCanvasLease *lease) {
+	g_mutex_lock(&strip_canvas_lock);
+	for (int i = 0; i < STRIP_CANVAS_SLOTS; i++) {
+		StripCanvas *slot = &strip_canvases[i];
+		if (slot->busy) {
+			continue;
+		}
+		if (slot->data == NULL || slot->size < size) {
+			g_free(slot->data);
+			slot->data = g_malloc(size);
+			slot->size = size;
+		}
+		slot->busy = TRUE;
+		lease->slot = i;
+		lease->data = slot->data;
+		g_mutex_unlock(&strip_canvas_lock);
+		return slot->data;
+	}
+	g_mutex_unlock(&strip_canvas_lock);
+	// The screen still holds every pooled canvas: make one that is freed with the texture.
+	lease->slot = -1;
+	lease->data = g_malloc(size);
+	return lease->data;
+}
+
+static void strip_canvas_release(gpointer user_data) {
+	StripCanvasLease *lease = user_data;
+	if (lease->slot >= 0) {
+		g_mutex_lock(&strip_canvas_lock);
+		strip_canvases[lease->slot].busy = FALSE;
+		g_mutex_unlock(&strip_canvas_lock);
+	} else {
+		g_free(lease->data);
+	}
+	g_free(lease);
+}
+
+static GBytes *strip_canvas_bytes(guint8 *canvas, gsize size, const StripCanvasLease *lease) {
+	StripCanvasLease *held = g_new0(StripCanvasLease, 1);
+	*held = *lease;
+	return g_bytes_new_with_free_func(canvas, size, strip_canvas_release, held);
+}
+
+GdkTexture *oss_strips_texture(OssFrame **frames, int bands, int canvas_width, int canvas_height, OssOutput *output) {
+	*output = OSS_OUTPUT_NONE;
+	if (bands < 1 || bands > 16 || canvas_width <= 0 || canvas_height <= 0 || (canvas_width % 2) != 0 || (canvas_height % 2) != 0) {
+		return NULL;
+	}
+	AVFrame *pictures[16];
+	memset(pictures, 0, sizeof pictures);
+	GdkTexture *texture = NULL;
+	for (int band = 0; band < bands; band++) {
+		pictures[band] = software_copy(frames[band]);
+		if (pictures[band] == NULL) {
+			goto done;
+		}
+	}
+	enum AVPixelFormat format = pictures[0]->format;
+	GdkMemoryFormat memory;
+	int planes;
+	gsize chroma_width = (gsize)(canvas_width / 2), chroma_height = (gsize)(canvas_height / 2);
+	gsize luma_size = (gsize)canvas_width * canvas_height;
+	gsize size;
+	if (format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P) {
+		memory = GDK_MEMORY_G8_B8_R8_420;
+		planes = 3;
+		size = luma_size + 2 * chroma_width * chroma_height;
+	} else if (format == AV_PIX_FMT_NV12) {
+		memory = GDK_MEMORY_G8_B8R8_420;
+		planes = 2;
+		size = luma_size + 2 * chroma_width * chroma_height;
+	} else {
+		// A 4:4:4 picture is joined after a conversion to RGB on the CPU, which keeps
+		// every chroma sample; the seams are the same problem whatever the layout.
+		gsize stride = (gsize)canvas_width * 4;
+		StripCanvasLease lease;
+		guint8 *canvas = strip_canvas_acquire(stride * canvas_height, &lease);
+		OssColor color = frames[0]->info.color;
+		int space = color.matrix == 9 || color.matrix == 10 || (color.bit_depth > 8 && color.primaries == 9 && color.matrix == 2)
+		                ? SWS_CS_BT2020
+		                : (color.matrix == 6 || color.matrix == 5 ? SWS_CS_SMPTE170M : SWS_CS_ITU709);
+		gboolean joined = TRUE;
+		for (int band = 0; band < bands && joined; band++) {
+			const AVFrame *picture = pictures[band];
+			int y = band * picture->height;
+			if (y >= canvas_height) {
+				continue;
+			}
+			int rows = MIN(picture->height, canvas_height - y);
+			struct SwsContext *sws = sws_getContext(picture->width, rows, picture->format, canvas_width, rows, AV_PIX_FMT_BGRA,
+			                                        SWS_BILINEAR, NULL, NULL, NULL);
+			if (sws == NULL) {
+				joined = FALSE;
+				break;
+			}
+			sws_setColorspaceDetails(sws, sws_getCoefficients(space), color.full_range ? 1 : 0, sws_getCoefficients(SWS_CS_DEFAULT),
+			                         1, 0, 1 << 16, 1 << 16);
+			const uint8_t *source[4] = {picture->data[0], picture->data[1], picture->data[2], picture->data[3]};
+			int source_stride[4] = {picture->linesize[0], picture->linesize[1], picture->linesize[2], picture->linesize[3]};
+			uint8_t *destination[4] = {canvas + (gsize)y * stride, NULL, NULL, NULL};
+			int destination_stride[4] = {(int)stride, 0, 0, 0};
+			sws_scale(sws, source, source_stride, 0, rows, destination, destination_stride);
+			sws_freeContext(sws);
+		}
+		if (joined) {
+			GdkMemoryTextureBuilder *builder = gdk_memory_texture_builder_new();
+			GBytes *bytes = strip_canvas_bytes(canvas, stride * canvas_height, &lease);
+			gdk_memory_texture_builder_set_bytes(builder, bytes);
+			gdk_memory_texture_builder_set_format(builder, GDK_MEMORY_B8G8R8X8);
+			gdk_memory_texture_builder_set_width(builder, canvas_width);
+			gdk_memory_texture_builder_set_height(builder, canvas_height);
+			gdk_memory_texture_builder_set_stride(builder, stride);
+			gdk_memory_texture_builder_set_color_state(builder, oss_rgb_color_state(color));
+			texture = gdk_memory_texture_builder_build(builder);
+			g_object_unref(builder);
+			g_bytes_unref(bytes);
+			*output = OSS_OUTPUT_COPY;
+		} else {
+			strip_canvas_release(g_memdup2(&lease, sizeof lease));
+		}
+		goto done;
+	}
+	StripCanvasLease lease;
+	guint8 *canvas = strip_canvas_acquire(size, &lease);
+	gboolean joined = TRUE;
+	gsize row = (gsize)canvas_width;
+	for (int band = 0; band < bands && joined; band++) {
+		const AVFrame *picture = pictures[band];
+		int visible_width = picture->width - picture->crop_left - picture->crop_right;
+		int visible_height = picture->height - picture->crop_top - picture->crop_bottom;
+		if (visible_width != canvas_width) {
+			joined = FALSE;
+			break;
+		}
+		int y = band * visible_height;
+		if (y >= canvas_height) {
+			continue;
+		}
+		int rows = MIN(visible_height, canvas_height - y);
+		int chroma_rows = (rows + 1) / 2;
+		int chroma_top = y / 2;
+		const guint8 *luma = picture->data[0] + (gsize)picture->crop_top * picture->linesize[0] + picture->crop_left;
+		if (planes == 3) {
+			for (int r = 0; r < rows; r++) {
+				memcpy(canvas + (gsize)(y + r) * row, luma + (gsize)r * picture->linesize[0], row);
+			}
+			const guint8 *u = picture->data[1] + (gsize)(picture->crop_top / 2) * picture->linesize[1] + picture->crop_left / 2;
+			const guint8 *v = picture->data[2] + (gsize)(picture->crop_top / 2) * picture->linesize[2] + picture->crop_left / 2;
+			gsize plane = luma_size;
+			for (int r = 0; r < chroma_rows && chroma_top + r < (int)chroma_height; r++) {
+				memcpy(canvas + plane + (gsize)(chroma_top + r) * chroma_width, u + (gsize)r * picture->linesize[1], chroma_width);
+				memcpy(canvas + plane + chroma_width * chroma_height + (gsize)(chroma_top + r) * chroma_width,
+				       v + (gsize)r * picture->linesize[2], chroma_width);
+			}
+		} else {
+			for (int r = 0; r < rows; r++) {
+				memcpy(canvas + (gsize)(y + r) * row, luma + (gsize)r * picture->linesize[0], row);
+			}
+			const guint8 *uv = picture->data[1] + (gsize)(picture->crop_top / 2) * picture->linesize[1] + (picture->crop_left / 2) * 2;
+			gsize plane = luma_size;
+			for (int r = 0; r < chroma_rows && chroma_top + r < (int)chroma_height; r++) {
+				memcpy(canvas + plane + (gsize)(chroma_top + r) * 2 * chroma_width, uv + (gsize)r * picture->linesize[1],
+				       2 * chroma_width);
+			}
+		}
+	}
+	if (joined) {
+		GdkMemoryTextureBuilder *builder = gdk_memory_texture_builder_new();
+		GBytes *bytes = strip_canvas_bytes(canvas, size, &lease);
+		gdk_memory_texture_builder_set_bytes(builder, bytes);
+		gdk_memory_texture_builder_set_format(builder, memory);
+		gdk_memory_texture_builder_set_width(builder, canvas_width);
+		gdk_memory_texture_builder_set_height(builder, canvas_height);
+		gdk_memory_texture_builder_set_stride(builder, row);
+#if GTK_CHECK_VERSION(4, 20, 0)
+		gdk_memory_texture_builder_set_stride_for_plane(builder, 1, chroma_width);
+		gdk_memory_texture_builder_set_stride_for_plane(builder, 2, chroma_width);
+		if (planes == 3) {
+			gdk_memory_texture_builder_set_offset(builder, 1, luma_size);
+			gdk_memory_texture_builder_set_offset(builder, 2, luma_size + chroma_width * chroma_height);
+		} else {
+			gdk_memory_texture_builder_set_offset(builder, 1, luma_size);
+			gdk_memory_texture_builder_set_stride_for_plane(builder, 1, 2 * chroma_width);
+		}
+#endif
+		gdk_memory_texture_builder_set_color_state(builder, oss_color_state(frames[0]->info.color));
+		texture = gdk_memory_texture_builder_build(builder);
+		g_object_unref(builder);
+		g_bytes_unref(bytes);
+		*output = OSS_OUTPUT_COPY;
+	} else {
+		strip_canvas_release(g_memdup2(&lease, sizeof lease));
+	}
+done:
+	for (int band = 0; band < bands; band++) {
+		av_frame_free(&pictures[band]);
+	}
+	return texture;
+}
+
 GdkTexture *oss_frame_texture(const OssFrame *frame, GdkDisplay *display, gboolean dmabuf, gint *dmabuf_failures, OssOutput *output) {
 	*output = OSS_OUTPUT_NONE;
 	if (!frame->info.hardware) {
